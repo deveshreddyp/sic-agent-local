@@ -6,7 +6,7 @@ import solc from "solc";
 import { createWalletClient, publicActions, parseEventLogs, http, erc20Abi } from "viem";
 import { foundry } from "viem/chains";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { createSicClient } from "sic-escrow-mcp";
+import { createSicClient, hashPayload } from "sic-escrow-mcp";
 import { fulfill } from "./fulfill.mjs";
 import { scriptedAgent } from "./agents.mjs";
 import { taskTools } from "./tools.mjs";
@@ -17,7 +17,9 @@ if (process.argv.length === 2) {
   );
   process.exit(0);
 }
-assert.deepEqual(process.argv.slice(2), ["--local"]);
+const inference = process.argv[3] === "--llm";
+assert.deepEqual(process.argv.slice(2), inference ? ["--local", "--llm"] : ["--local"]);
+const localModel = inference ? await (await import("./llm/qwen.mjs")).loadWorker() : null;
 const root = process.env.SIC_SOURCE || "../sic-escrow";
 const rev = "834b12def092c0008672f57defca35391e0a1e04";
 const sources = {};
@@ -52,8 +54,14 @@ for (const err of build.errors || [])
   if (err.severity === "error") throw Error(err.formattedMessage);
 const port = 19347;
 const rpcUrl = "http://127.0.0.1:" + port;
+const target = {
+  "linux-x64": "linux-amd64/bin/anvil",
+  "darwin-arm64": "darwin-arm64/bin/anvil",
+  "win32-x64": "win32-amd64/bin/anvil.exe",
+}[process.platform + "-" + process.arch];
+assert.ok(target, "Unsupported Anvil platform");
 const node = spawn(
-  "node_modules/@foundry-rs/anvil-linux-amd64/bin/anvil",
+  "node_modules/@foundry-rs/anvil-" + target,
   ["--host", "127.0.0.1", "--port", String(port), "--chain-id", "31337"],
   { stdio: ["ignore", "pipe", "ignore"] },
 );
@@ -69,15 +77,15 @@ try {
       }
     });
   });
-  const keys = [generatePrivateKey(), generatePrivateKey()];
-  const [owner, worker] = keys.map((k) => privateKeyToAccount(k));
+  const keys = Array.from({ length: 3 }, () => generatePrivateKey());
+  const [owner, worker, arbiter] = keys.map((k) => privateKeyToAccount(k));
   const chain = createWalletClient({
     account: owner,
     chain: foundry,
     transport: http(rpcUrl),
   }).extend(publicActions);
   assert.equal(await chain.getChainId(), 31337);
-  for (const account of [owner, worker])
+  for (const account of [owner, worker, arbiter])
     await chain.request({
       method: "anvil_setBalance",
       params: [account.address, "0x56bc75e2d63100000"],
@@ -107,7 +115,7 @@ try {
   const escrow = await deploy("SICEscrow", [
     usdc,
     treasury.address,
-    owner.address,
+    arbiter.address,
     50,
     259200n,
     false,
@@ -117,7 +125,7 @@ try {
       address: usdc,
       abi: build.contracts["src/MockUSDC.sol"].MockUSDC.abi,
       functionName: "mint",
-      args: [owner.address, 100000000n],
+      args: [owner.address, 200000000n],
     }),
   );
   const clients = await Promise.all(
@@ -125,7 +133,7 @@ try {
       createSicClient({ privateKey, rpcUrl, usdc, escrow }),
     ),
   );
-  const [buyer, seller] = clients;
+  const [buyer, seller, judge] = clients;
   assert.equal(await buyer.decimals(), 6);
   const balance = async (account) =>
     chain.readContract({
@@ -134,7 +142,12 @@ try {
       functionName: "balanceOf",
       args: [account.address],
     });
+  const shares = { reject: 0, split: 4000, uphold: 10000 };
   const run = async (mode) => {
+    const share = shares[mode];
+    const reason = "Invoice requires manual review";
+    const disputeEvents = ["TaskPosted", "TaskAssigned", "ResultSubmitted",
+      "TaskDisputed", "DisputeResolved"];
     const direct = mode === "hire";
     const values = direct ? [99, 101, 550] : [1200, 49, 300];
     const spec = JSON.stringify({ operation: "sum_cents", values });
@@ -169,17 +182,51 @@ try {
         /Unapproved/,
       );
       assert.equal((await p.inspect.execute({})).statusName, "Assigned");
-      const execution = await fulfill(w, spec);
+      const execution = await fulfill(w, spec, localModel?.model);
       computed = execution.computed;
       assert.equal(computed, result);
       stages.push(execution.submission);
       assert.equal((await p.preview.execute({})).workerNet, fee.workerNet);
-      stages.push(await post("accept"));
+      const id = BigInt(execution.submission.task);
+      const record = async (tx, expected) => {
+        await receipt(tx.hash);
+        const row = await buyer.readTask(id);
+        assert.equal(row.statusName, expected);
+        assert.equal(row.resultHash, hashPayload(result));
+        stages.push({ task: String(id), status: expected, transaction: tx.hash });
+      };
+      // Simulation failures must be the named contract errors, not RPC failures.
+      const refuse = (account, functionName, args, errorName) =>
+        assert.rejects(chain.simulateContract({
+          account: account.address, address: escrow,
+          abi: build.contracts["src/SICEscrow.sol"].SICEscrow.abi,
+          functionName, args,
+        }), (err) => err.cause?.data?.errorName === errorName);
+      if (share !== undefined) {
+        await record(await buyer.disputeTask(id, reason), "Disputed");
+        assert.equal((await buyer.readTask(id)).disputeReasonHash, hashPayload(reason));
+        await refuse(worker, "resolveDispute", [id, share], "NotArbiter");
+        await refuse(arbiter, "resolveDispute", [id, 10001], "ShareOutOfRange");
+        await refuse(owner, "acceptTask", [id], "InvalidStatus");
+        assert.equal(await balance({ address: escrow }), 25000000n);
+        await record(await judge.resolveDispute(id, share),
+          share === 0 ? "Refunded" : share === 10000 ? "Accepted" : "Resolved");
+        await refuse(arbiter, "resolveDispute", [id, share], "InvalidStatus");
+      } else if (mode === "finalize") {
+        await refuse(worker, "finalizeTask", [id], "ReviewWindowNotElapsed");
+        await chain.request({ method: "evm_increaseTime", params: [259201] });
+        await chain.request({ method: "evm_mine", params: [] });
+        await refuse(owner, "disputeTask", [id, hashPayload(reason)], "ReviewWindowElapsed");
+        await record(await seller.finalizeTask(id), "Accepted");
+      } else stages.push(await post("accept"));
     }
     const net = (await balance(worker)) - before;
-    assert.equal(net, ["cancel", "refund"].includes(mode) ? 0n : 24875000n);
+    const gross = ["cancel", "refund"].includes(mode) ? 0n :
+      25000000n * BigInt(share ?? 10000) / 10000n;
+    const returned = 25000000n - gross;
+    assert.equal(net, gross - gross / 200n);
     const paidFee = (await balance(treasury)) - feesBefore;
-    assert.equal(paidFee, net ? 125000n : 0n);
+    assert.equal(paidFee, gross / 200n);
     assert.equal(available - (await balance(owner)), net + paidFee);
     assert.equal(await balance({ address: escrow }), 0n);
     const events = [];
@@ -196,7 +243,17 @@ try {
         if (args.worker) assert.equal(args.worker, worker.address);
         if (args.poster) assert.equal(args.poster, owner.address);
         if (args.amount !== undefined) assert.equal(args.amount, 25000000n);
-        if (eventName === "TaskAccepted") {
+        if (eventName === "TaskDisputed") {
+          assert.equal(args.caller, owner.address);
+          assert.equal(args.reasonHash, hashPayload(reason));
+        }
+        if (eventName === "DisputeResolved") {
+          assert.equal(args.arbiter, arbiter.address);
+          assert.equal(args.workerShareBps, share);
+          assert.equal(args.posterRefund, returned);
+        }
+        if (eventName === "TaskFinalized") assert.equal(args.caller, worker.address);
+        if (["TaskAccepted", "TaskFinalized", "DisputeResolved"].includes(eventName)) {
           assert.equal(args.workerNet, net);
           assert.equal(args.fee, paidFee);
         }
@@ -204,6 +261,8 @@ try {
       }
     }
     assert.deepEqual(events, {
+      reject: disputeEvents, split: disputeEvents, uphold: disputeEvents,
+      finalize: ["TaskPosted", "TaskAssigned", "ResultSubmitted", "TaskFinalized"],
       claim: ["TaskPosted", "TaskClaimed", "ResultSubmitted", "TaskAccepted"],
       hire: ["TaskPosted", "TaskAssigned", "ResultSubmitted", "TaskAccepted"],
       cancel: ["TaskPosted", "TaskCancelled"],
@@ -213,13 +272,17 @@ try {
       JSON.stringify({
         mode, values, computed, events,
         stages,
+        posterRefundMicroUSDC: String(returned),
         workerMicroUSDC: String(net),
         feeMicroUSDC: String(paidFee),
       }),
     );
   };
-  for (const mode of ["claim", "hire", "cancel", "refund"]) await run(mode);
-  assert.equal((await buyer.listTasks()).length, 4);
+  const modes = inference ? ["claim"] :
+    ["claim", "hire", "cancel", "refund", "reject", "split", "uphold", "finalize"];
+  for (const mode of modes) await run(mode);
+  assert.equal((await buyer.listTasks()).length, modes.length);
 } finally {
   node.kill();
+  await localModel?.dispose();
 }
