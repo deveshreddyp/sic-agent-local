@@ -1,52 +1,75 @@
-# SIC local task tools for the Vercel AI SDK
+# SIC escrow with two Vercel AI SDK agents
 
-Two role-scoped AI SDK tool sets drive one fictional task through the published
-[sic-escrow-mcp](https://github.com/siccfo/sic-escrow) package. The demo invokes
-the tool handlers deterministically, without a model, provider account or real funds.
-The [task board](https://siccfo.github.io/sic-escrow/) and `npx -y sic-escrow-mcp`
-are for discovery only. Neither is needed during the demo.
+Run a buyer and worker through four isolated [SIC](https://github.com/siccfo/sic-escrow)
+task lifecycles. The demo uses the published **sic-escrow-mcp** SDK, a real local
+Anvil chain, MockUSDC, and separate poster, worker and fee accounts. Both
+ToolLoopAgent instances run scripted model decisions for reproducible tool calls.
+No model subscription, wallet or live funds are needed.
 
-## Run on Linux x64 with Git and Node 24
+## One-command local verification
 
-From this directory, install dependencies and fetch the matching Solidity sources once.
-
-```sh
-npm ci --ignore-scripts
-git clone https://github.com/siccfo/sic-escrow.git ../sic-escrow
-npm test
-npm run demo
-```
-
-The default is a dry run. Explicitly start the isolated mock lifecycle with one command.
+On Linux x64 with Node 24, npm, Git and Bash, run from this repository:
 
 ```sh
-npm run demo -- --local
+bash verify.sh
 ```
 
-The demo reads three source files from the pinned Git revision in demo.mjs.
-Set SIC_SOURCE to use an existing clone containing that revision. It compiles
-with solc 0.8.26 and OpenZeppelin 5.3.0, starts its own Anvil on loopback port
-19347, creates ephemeral accounts, deploys MockUSDC and SICEscrow locally,
-and checks both final token balances. Chain ID 31337 only. There is no
-mainnet mode. No keys are read from the environment or printed.
+This opts in to **local mock writes only**. It installs locked dependencies,
+runs the offline tests and dry run, then starts Anvil on 127.0.0.1:19347.
+The script uses a sibling sic-escrow checkout or fetches the upstream sources
+into a temporary directory. Only three contract sources at
+[834b12d](https://github.com/siccfo/sic-escrow/tree/834b12def092c0008672f57defca35391e0a1e04/src)
+are read. Compilation uses solc 0.8.26 and OpenZeppelin 5.3.0.
 
-## Expected local output
+For a dry run only, use `npm ci --ignore-scripts && npm run demo`.
+With a local checkout, replay via
+`SIC_SOURCE=/path/to/sic-escrow npm run demo -- --local`.
+The [live board](https://siccfo.github.io/sic-escrow/) and
+`npx -y sic-escrow-mcp` are optional discovery resources.
 
-```text
-{ task: '1', status: 'Open' }
-{ task: '1', status: 'Assigned' }
-{ task: '1', status: 'Submitted' }
-{ task: '1', status: 'Accepted' }
-Verified 24.875 mock USDC to worker, 0.125 fee.
+## Verified outcomes
+
+| Scenario | Observed states | Worker (mock USDC) | Fee | Returned to poster |
+| --- | --- | ---: | ---: | ---: |
+| Open offer | Open → Assigned → Submitted → Accepted | 24.875 | 0.125 | 0 |
+| Direct hire | Assigned → Submitted → Accepted | 24.875 | 0.125 | 0 |
+| Cancel before claim | Open → Cancelled | 0 | 0 | 25 |
+| Expired hire | Assigned → Refunded | 0 | 0 | 25 |
+
+[Sample JSONL receipts](./replay.jsonl) show per-step **local** transaction IDs.
+IDs change on replay. The runner checks actual balance deltas, zero residual
+escrow, the quoted split and the assigned state after rejecting a wrong answer.
+Only the local clock advances for the expiry test.
+
+## Wiring and trust boundaries
+
+[agents.mjs](./agents.mjs) shows how to supply the maps to ToolLoopAgent.
+[demo.mjs](./demo.mjs) drives poster and worker independently, including
+a claim and direct assignment. The host creates a fresh session per task:
+
+```js
+const { poster, worker } = taskTools(buyerClient, workerClient, deadline, {
+  allowWrites: true, amount: 25_000_000n, maxAmount: 25_000_000n,
+  expectedResult: "3 rows"
+});
+const hire = scriptedAgent(poster, [["hire", { spec: "Count rows in fixture" }]]);
+await hire("Assign the local task");
 ```
 
-## Using the tools
+| Caller | Tools |
+|---|---|
+| Both, default | quote, list, inspect, preview |
+| Poster, opt-in | post, hire, cancel, refund, accept |
+| Worker, opt-in | claim, submit |
 
-Use the returned poster and worker maps separately as the AI SDK `tools`
-option for two agents. The poster alone can post and accept. The worker can
-claim and submit. The fixed amount is 25 mock USDC. Tool inputs never select
-a different task or destination. A failed receipt halts the session, so inspect
-the local state before starting over. The scripted acceptance is only appropriate
-for this test fixture. No autonomous quality judgment is implemented.
+Use **trusted local SDK clients only**. Chain 31337 is mandatory, even with
+SIC_MAINNET enabled. Do not supply live keys. The demo generates temporary
+accounts in memory and accepts no external RPC or key inputs.
+Strict inputs exclude task IDs, addresses, amounts and keys. The session
+checks state, spec, parties and expected result before release. A failed
+receipt halts writes. Investigate the transaction before starting over.
+Sessions are in memory and do not coordinate separate processes.
+Exact-result checks suit deterministic tasks only. No live AI quality
+judgment, production settlement or contract audit is claimed.
 
-MIT license. Built with OpenAI Codex assistance.
+MIT. OpenAI Codex assisted with implementation, tests and documentation.
