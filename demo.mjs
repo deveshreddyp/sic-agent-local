@@ -57,6 +57,7 @@ const rpcUrl = "http://127.0.0.1:" + port;
 const target = {
   "linux-x64": "linux-amd64/bin/anvil",
   "darwin-arm64": "darwin-arm64/bin/anvil",
+  "darwin-x64": "darwin-amd64/bin/anvil",
   "win32-x64": "win32-amd64/bin/anvil.exe",
 }[process.platform + "-" + process.arch];
 assert.ok(target, "Unsupported Anvil platform");

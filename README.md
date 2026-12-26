@@ -27,7 +27,7 @@ data. The demo makes no claim about general model reliability.
 
 ## One-command local verification
 
-With Node 24, npm, Git and Bash, run from this repository on Linux x64, macOS arm64 or Windows x64 (Git Bash):
+With Node 24, npm, Git and Bash, run from this repository on Linux x64, macOS arm64 or x64, or Windows x64 (Git Bash):
 
 ```sh
 bash verify.sh
