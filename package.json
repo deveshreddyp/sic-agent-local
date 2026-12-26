@@ -1,0 +1,22 @@
+{
+  "name": "sic-agent",
+  "version": "1.0.0",
+  "description": "Local-only SIC escrow tools for the Vercel AI SDK",
+  "scripts": {
+    "test": "node --test",
+    "demo": "node demo.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@foundry-rs/anvil-linux-amd64": "^1.7.1",
+    "@openzeppelin/contracts": "5.3.0",
+    "ai": "^6.0.353",
+    "sic-escrow-mcp": "^0.1.0",
+    "solc": "0.8.26",
+    "viem": "^2.58.15",
+    "zod": "^4.6.7"
+  }
+}
