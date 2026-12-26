@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import solc from "solc";
-import { createWalletClient, publicActions, http, erc20Abi } from "viem";
+import { createWalletClient, publicActions, parseEventLogs, http, erc20Abi } from "viem";
 import { foundry } from "viem/chains";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createSicClient } from "sic-escrow-mcp";
+import { fulfill } from "./fulfill.mjs";
 import { scriptedAgent } from "./agents.mjs";
 import { taskTools } from "./tools.mjs";
 
@@ -126,8 +127,6 @@ try {
   );
   const [buyer, seller] = clients;
   assert.equal(await buyer.decimals(), 6);
-  const spec = "Count the data rows: apple, pear, lime";
-  const result = "3 rows";
   const balance = async (account) =>
     chain.readContract({
       address: usdc,
@@ -136,6 +135,11 @@ try {
       args: [account.address],
     });
   const run = async (mode) => {
+    const direct = mode === "hire";
+    const values = direct ? [99, 101, 550] : [1200, 49, 300];
+    const spec = JSON.stringify({ operation: "sum_cents", values });
+    const result = direct ? "750 cents" : "1549 cents";
+    let computed;
     const deadline = (await chain.getBlock()).timestamp + 86400n;
     const { poster: p, worker: w } = taskTools(buyer, seller, deadline, {
       allowWrites: true,
@@ -151,10 +155,7 @@ try {
       [open ? "post" : "hire", { spec }],
       ["accept", {}],
     ]);
-    const work = scriptedAgent(w, [
-      ...(open ? [["claim", {}]] : []),
-      ["submit", { result }],
-    ]);
+    const work = scriptedAgent(w, [["claim", {}]]);
     const stages = [await post(mode)];
     if (mode === "cancel") stages.push(await p.cancel.execute({}));
     else if (mode === "refund") {
@@ -164,11 +165,14 @@ try {
     } else {
       if (open) stages.push(await work("claim"));
       await assert.rejects(
-        w.submit.execute({ result: "4 rows" }),
+        w.submit.execute({ result: "1 cents" }),
         /Unapproved/,
       );
       assert.equal((await p.inspect.execute({})).statusName, "Assigned");
-      stages.push(await work("submit"));
+      const execution = await fulfill(w, spec);
+      computed = execution.computed;
+      assert.equal(computed, result);
+      stages.push(execution.submission);
       assert.equal((await p.preview.execute({})).workerNet, fee.workerNet);
       stages.push(await post("accept"));
     }
@@ -178,9 +182,36 @@ try {
     assert.equal(paidFee, net ? 125000n : 0n);
     assert.equal(available - (await balance(owner)), net + paidFee);
     assert.equal(await balance({ address: escrow }), 0n);
+    const events = [];
+    for (const step of stages) {
+      const mined = await receipt(step.transaction);
+      assert.equal(mined.to.toLowerCase(), escrow.toLowerCase());
+      const logs = parseEventLogs({
+        abi: build.contracts["src/SICEscrow.sol"].SICEscrow.abi,
+        logs: mined.logs.filter((log) => log.address.toLowerCase() === escrow.toLowerCase()),
+        strict: true,
+      });
+      for (const { eventName, args } of logs) {
+        assert.equal(String(args.taskId), step.task);
+        if (args.worker) assert.equal(args.worker, worker.address);
+        if (args.poster) assert.equal(args.poster, owner.address);
+        if (args.amount !== undefined) assert.equal(args.amount, 25000000n);
+        if (eventName === "TaskAccepted") {
+          assert.equal(args.workerNet, net);
+          assert.equal(args.fee, paidFee);
+        }
+        events.push(eventName);
+      }
+    }
+    assert.deepEqual(events, {
+      claim: ["TaskPosted", "TaskClaimed", "ResultSubmitted", "TaskAccepted"],
+      hire: ["TaskPosted", "TaskAssigned", "ResultSubmitted", "TaskAccepted"],
+      cancel: ["TaskPosted", "TaskCancelled"],
+      refund: ["TaskPosted", "TaskAssigned", "TaskRefunded"],
+    }[mode]);
     console.log(
       JSON.stringify({
-        mode,
+        mode, values, computed, events,
         stages,
         workerMicroUSDC: String(net),
         feeMicroUSDC: String(paidFee),

@@ -6,6 +6,25 @@ Anvil chain, MockUSDC, and separate poster, worker and fee accounts. Both
 ToolLoopAgent instances run scripted model decisions for reproducible tool calls.
 No model subscription, wallet or live funds are needed.
 
+## What actually gets paid?
+
+The worker receives an invoice, never the poster’s answer key. In the open
+offer it totals 1,200 + 49 + 300 cents. In the direct hire it totals
+99 + 101 + 550 cents. The host separately approves 1,549 and 750 cents
+respectively. The worker checks the invoice against the assigned task’s
+on-chain spec hash, calculates the total and submits the tool output in
+a second step of the same ToolLoopAgent run. An incorrect submission is
+rejected before the correct one is attempted.
+
+[Worker implementation](./fulfill.mjs) · [Regression tests](./fulfill.test.mjs) · [CI](https://github.com/deveshreddyp/sic-agent-local/actions/workflows/replay.yml)
+
+The included model scripts tool selection for CI. It reads the calculation
+from the tool response. It has no stored invoice answer. For a custom
+Vercel AI SDK model, pass a tool-capable model as the third argument to
+`fulfill(worker, spec, model)` on an assigned session. Only the calculate
+and submit tools are exposed. The model receives the total, so use synthetic
+data. CI uses no external provider and does not measure LLM reliability.
+
 ## One-command local verification
 
 On Linux x64 with Node 24, npm, Git and Bash, run from this repository:
@@ -37,7 +56,9 @@ The [live board](https://siccfo.github.io/sic-escrow/) and
 | Expired hire | Assigned → Refunded | 0 | 0 | 25 |
 
 [Sample JSONL receipts](./replay.jsonl) show per-step **local** transaction IDs.
-IDs change on replay. The runner checks actual balance deltas, zero residual
+IDs change on replay. Each run decodes events from the deployed escrow
+only, checks their order and task IDs, and reconciles TaskAccepted amounts
+with the worker and treasury balance changes. The runner checks actual balance deltas, zero residual
 escrow, the quoted split and the assigned state after rejecting a wrong answer.
 Only the local clock advances for the expiry test.
 
@@ -50,10 +71,14 @@ a claim and direct assignment. The host creates a fresh session per task:
 ```js
 const { poster, worker } = taskTools(buyerClient, workerClient, deadline, {
   allowWrites: true, amount: 25_000_000n, maxAmount: 25_000_000n,
-  expectedResult: "3 rows"
+  expectedResult: "750 cents"
 });
-const hire = scriptedAgent(poster, [["hire", { spec: "Count rows in fixture" }]]);
+const spec = JSON.stringify({ operation: "sum_cents", values: [99, 101, 550] });
+const hire = scriptedAgent(poster, [["hire", { spec }]]);
 await hire("Assign the local task");
+const { computed, submission } = await fulfill(worker, spec);
+// The poster retains release authority.
+await poster.accept.execute({});
 ```
 
 | Caller | Tools |
