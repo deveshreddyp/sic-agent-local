@@ -46,6 +46,10 @@ With a local checkout, replay via
 The [live board](https://siccfo.github.io/sic-escrow/) and
 `npx -y sic-escrow-mcp` are optional discovery resources.
 
+## Dependency scope
+
+The SDK remains locked to 0.1.0. An npm override shares Zod 4.6.7 with the host to avoid the affected nested version in [GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5). The local SDK replay and MCP tool registration were checked with this override. This is not a clean security audit: the pinned OpenZeppelin and solc toolchain still have npm audit findings (including solc's transitive `tmp` dependency). They are retained to reproduce the specified local contract build; no production deployment is supported. OpenAI Codex assisted with the dependency review and regression checks.
+
 ## Real local model demo
 
 On Linux x64 with curl, run:
