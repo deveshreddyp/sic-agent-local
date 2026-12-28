@@ -23,5 +23,10 @@
     "@foundry-rs/anvil-darwin-arm64": "1.7.1",
     "@foundry-rs/anvil-linux-amd64": "1.7.1",
     "@foundry-rs/anvil-win32-amd64": "1.7.1"
+  },
+  "overrides": {
+    "sic-escrow-mcp": {
+      "zod": "4.6.7"
+    }
   }
 }
